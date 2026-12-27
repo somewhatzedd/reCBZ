@@ -1,5 +1,10 @@
 # reCBZ - comic book repacker
 
+> [!NOTE]
+>This is a continuation of the original project, [reCBZ](https://github.com/avalonv/reCBZ), which was created by [avalonv](https://github.com/avalonv). I forked this project in order to improve it with better handling, proper checks, and a wider range of compatibility with archives and file types. The original description for the project is below, but **the listed install instructions are for the previous version, not the updated one.** 
+>
+>Full disclosure: AI is involved, see [my profile](https://github.com/somewhatzedd) for more details on how it's used in my repositories/forks.
+
 ### Abstract
 
 Originally, I created this to save disk space. I own a large digital manga library, which unsurprisingly uses a lot of space. This isn't really a problem most of the time, but it limits what I can put on my Kobo e-Reader (which has "only" 32GB of storage). I prefer to keep the original files intact on [Calibre](https://github.com/kovidgoyal/calibre) on my computer, but use this tool to optimize the .cbz files in bulk so they use less space on my Kobo.
@@ -54,6 +59,16 @@ Accepts .cbz, .zip, .epub, .cbt, .cbr/.rar and .cb7/.7z files, or a collection o
 The output file(s) will always be saved to the current directory as `filename [reCBZ].extension`, unless **--overwrite** is specified.
 
 If some of the files can't be read, the rest are still repacked, and the ones that failed are listed at the end. With **--join** nothing is written instead, unless **--force** is used to leave them out.
+
+An archive which contains other archives becomes a single book, with a chapter for each of them.
+
+### Checking files
+
+Every file is quickly evaluated before starting. Those which can't be used are left out, while anything that only looks suspicious is reported, but still repacked: missing or repeated pages and chapters, or contents which seem to belong to another book.
+
+Use **--check** to also read every page, without writing anything:
+
+    recbz --check *.cbz
 
 ### Config
 
