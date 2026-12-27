@@ -19,7 +19,7 @@ def make_7z(tmp_path, dest, pages=3):
     with zipfile.ZipFile(make_archive(tmp_path / 'temp.zip', pages)) as archive:
         archive.extractall(folder)
     import subprocess
-    commands = list(sources._external_commands('x', tmp_path))
+    commands = list(sources._unpack_commands('x', tmp_path))
     for name, _ in commands:
         program = shutil.which(name)
         if program and '7z' in Path(name).name:
@@ -96,16 +96,6 @@ def test_unreadable_files_have_a_reason(tmp_path, data, reason):
     dest.mkdir()
     with pytest.raises(sources.UnsupportedFileError, match=reason):
         sources.unpack(book, dest)
-
-
-def test_archive_of_archives(tmp_path):
-    inner = make_archive(tmp_path / 'inner.cbz').read_bytes()
-    book = make_archive(tmp_path / 'book.zip', 0, [('Chapter 1.cbz', inner)])
-    dest = tmp_path / 'dest'
-    dest.mkdir()
-    sources.unpack(book, dest)
-    with pytest.raises(sources.UnsupportedFileError, match='contains other archives'):
-        sources.find_pages(dest)
 
 
 def test_names_differing_only_by_case(tmp_path):

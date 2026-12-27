@@ -1,10 +1,13 @@
 import time
+from collections import Counter
 from pathlib import Path
+
+from PIL import Image
 
 import reCBZ
 import reCBZ.config as config
 from reCBZ.archive import ComicArchive
-from reCBZ.util import human_bytes, pct_change, shorten, mylog
+from reCBZ.util import human_bytes, pct_change, shorten, mylog, map_workers, worker_sigint_CTRL_C
 
 actual_stem = ''
 _saved = set() # files created by this process
@@ -105,6 +108,42 @@ def save(book):
     else:
         new_fp = book.fp
     return str(new_fp)
+
+
+@worker_sigint_CTRL_C
+def check_page_worker(fp) -> tuple:
+    """Return the format and size of an image, or the reason it can't be read"""
+    try:
+        with Image.open(fp) as img:
+            img.load()
+            return True, img.format, img.size
+    except Exception as err: # Pillow's parsers raise all sorts of things
+        return False, str(err) or type(err).__name__, None
+
+
+def check_archive(fp:str) -> None:
+    """Unpack and read every page. Raises AbortedRepackError if any is damaged"""
+    book = ComicArchive(fp)
+    try:
+        chapters = book.fetch_chapters()
+        paths = [page.fp for page in book.fetch_pages()]
+        results = map_workers(check_page_worker, paths)
+    finally:
+        book.cleanup()
+    mylog('', progress=True)
+    damaged = 0
+    for path, (success, detail, _) in zip(paths, results):
+        if not success:
+            damaged += 1
+            print(f'[!] damaged page: {book.describe(path)}: {detail}')
+    if damaged > 0:
+        raise AbortedRepackError(f'{damaged} damaged pages')
+    formats = Counter(detail for _, detail, _ in results)
+    size, _ = Counter(size for _, _, size in results).most_common(1)[0]
+    if config.loglevel >= 0:
+        in_chapters = f' in {len(chapters)} chapters' if len(chapters) > 1 else ''
+        print(f"[i] {Path(fp).name}: {len(paths)} pages{in_chapters}, "
+              f"{'/'.join(sorted(formats))}, mostly {size[0]}x{size[1]}")
 
 
 def compare_fmts_archive(fp:str, quiet=False) -> tuple:

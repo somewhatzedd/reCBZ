@@ -8,7 +8,7 @@ from pathlib import Path
 
 import reCBZ
 import reCBZ.config as config
-from reCBZ import sources, wrappers, util
+from reCBZ import evaluate, sources, wrappers, util
 from reCBZ.profiles import ProfileDict
 
 
@@ -26,7 +26,12 @@ def print_title() -> None:
 
 def expand_paths(arglist:list) -> list:
     """Expand wildcards, which Windows shells leave up to each program, in the
-    order a human would sort the files"""
+    order a human would sort the files.
+
+    What we're essentially trying to supplant here is powershell's obtuse
+    Get-ChildItem 'pattern' | foreach {cmd $_.FullName}, because it's just
+    ridiculous expecting users to memorize that when a simple asterisk could do
+    the job. PS if you're using Windows this is a reminder your OS SUCKS ASS"""
     import glob
 
     new = []
@@ -46,8 +51,8 @@ def expand_paths(arglist:list) -> list:
     return new
 
 
-def print_problems(problems:list, total:int) -> None:
-    print(f'[!] {len(problems)} of {total} files were not repacked:')
+def print_problems(problems:list, total:int, verdict='were not repacked') -> None:
+    print(f'[!] {len(problems)} of {total} files {verdict}:')
     for path, reason in problems:
         print(f'    {path}: {reason}')
 
@@ -120,6 +125,12 @@ def main():
         dest="mode",
         action="store_const",
         help="combine all files into one, in the order given. wildcards are sorted")
+    parser.add_argument( "--check", # mode_group
+        default=None,
+        const='check',
+        dest="mode",
+        action="store_const",
+        help="thoroughly look for problems in each file, without writing anything")
     parser.add_argument( "--noprev",
         default=False,
         dest="noprev",
@@ -127,7 +138,7 @@ def main():
         help="ignore previously repacked files")
     log_group = ('verbose', 'silent')
     mutually_exclusive_groups.append(log_group)
-    mode_group = ('compare', 'assist', 'a', 'auto', 'A', 'join', 'J')
+    mode_group = ('check', 'compare', 'assist', 'a', 'auto', 'A', 'join', 'J')
     mutually_exclusive_groups.append(mode_group)
 
     archive_group = parser.add_argument_group(title="archive options")
@@ -388,15 +399,32 @@ def main():
 
     # everything passed. do stuff
     if reCBZ.SHOWTITLE and config.loglevel >= 0: print_title()
+    checking = args.mode == 'check'
     modes = {None: wrappers.repack_archive,
+             'check': wrappers.check_archive,
              'compare': wrappers.compare_fmts_archive,
              'assist': wrappers.assist_repack_archive,
              'auto': wrappers.auto_repack_archive}
-    if args.mode == 'join':
-        tasks = [(paths[0], lambda _: wrappers.join_archives(paths[0], paths[1:]))]
-    else:
-        tasks = [(filename, modes[args.mode]) for filename in paths]
     try:
+        # look for anything wrong before making any changes
+        unusable = evaluate.evaluate_all(paths, notes=checking or config.loglevel > 0)
+        problems.extend(unusable)
+        skipped = [path for path, _ in unusable]
+        paths = [path for path in paths if path not in skipped]
+        if args.mode == 'join':
+            if unusable and not config.force_write:
+                print(f'{reCBZ.CMDNAME}: join: use --force to leave them out')
+                paths = []
+            elif len(paths) < 2:
+                print(f'{reCBZ.CMDNAME}: join: at least two valid files are needed')
+                return 2
+            else: # anything left out was at the user's request
+                for path, reason in problems:
+                    print(f'[!] leaving out {path}: {reason}')
+                problems.clear()
+            tasks = [(paths[0], lambda _: wrappers.join_archives(paths[0], paths[1:]))] if paths else []
+        else:
+            tasks = [(filename, modes[args.mode]) for filename in paths]
         for filename, action in tasks:
             try:
                 action(filename)
@@ -420,8 +448,10 @@ def main():
     if args.mode == 'join':
         return 2 if problems else 0
     if problems:
-        print_problems(problems, total)
+        print_problems(problems, total, 'have problems' if checking else 'were not repacked')
         return 2
+    if checking and config.loglevel >= 0:
+        print(f'[i] No problems found in {total} files')
     return 0
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ from PIL import Image
 import reCBZ
 import reCBZ.config as config
 from reCBZ.formats import *
-from reCBZ.sources import UnsupportedFileError, find_pages, unpack
+from reCBZ.sources import NoImagesError, UnsupportedFileError, find_pages, unpack
 from reCBZ.util import mylog, map_workers, worker_sigint_CTRL_C, human_sort
 
 # TODO:
@@ -24,6 +24,7 @@ from reCBZ.util import mylog, map_workers, worker_sigint_CTRL_C, human_sort
 VALID_BOOK_FORMATS:tuple = ('cbz', 'zip', 'epub', 'mobi')
 SOURCE_NAME:str = 'Source'
 chapter_prefix:str = 'v' # :) :D C:
+MAX_NESTING:int = 3 # archives inside of archives
 
 
 def zip_names(pages) -> list:
@@ -275,7 +276,7 @@ class Page():
 
 
 class ComicArchive():
-    def __init__(self, filename:str):
+    def __init__(self, filename:str, nesting:int=0):
         mylog('Archive: __init__')
         if Path(filename).exists():
             self.fp:Path = Path(filename)
@@ -295,6 +296,8 @@ class ComicArchive():
         reCBZ.GLOBAL_CACHEDIR.mkdir(exist_ok=True)
         self._cachedir = Path(tempfile.mkdtemp(prefix='book_', dir=reCBZ.GLOBAL_CACHEDIR))
         self._comic_info = None
+        self._nesting = nesting
+        self._nested = [] # archives found inside of this one
         self._sources = {self._cachedir.name: self.fp.name}
         self._converted_dirs = []
         self._extracted = False
@@ -326,16 +329,43 @@ class ComicArchive():
         return chapters
 
     def extract(self) -> tuple:
-        """Unpack, and return the pages in reading order"""
+        """Unpack, and return the pages in reading order. Any archives inside
+        become chapters, following the pages which aren't in one"""
         mylog(f'Extracting: {self.fp}', progress=True)
         unpack(self.fp, self._cachedir)
-        images, others = find_pages(self._cachedir)
+        images, archives, others = find_pages(self._cachedir)
         for path in others:
             mylog(f'ignoring {path.relative_to(self._cachedir)}')
             if path.name.lower() == 'comicinfo.xml':
                 self._comic_info = path
+        pages = [Page(path) for path in images]
+        if archives:
+            self._chapter_lengths = [len(pages)] if pages else []
+        for path in archives:
+            for chapter in self._open_nested(path, optional=bool(pages)):
+                self._chapter_lengths.append(len(chapter))
+                pages.extend(chapter)
+        if not pages:
+            raise NoImagesError('no images found')
         mylog('', progress=True)
-        return tuple(Page(path) for path in images)
+        return tuple(pages)
+
+    def _open_nested(self, path, optional) -> list:
+        """Return the chapters of an archive found inside of this one"""
+        if self._nesting >= MAX_NESTING:
+            raise UnsupportedFileError('too many archives inside of each other')
+        book = ComicArchive(str(path), self._nesting + 1)
+        self._nested.append(book)
+        try:
+            chapters = book.fetch_chapters()
+        except UnsupportedFileError as err:
+            # not every archive is a chapter, some come with unrelated extras
+            if (optional and isinstance(err, NoImagesError)) or config.force_write:
+                print(f'[!] {self.fp.name}: leaving out {path.name}: {err}')
+                return []
+            raise UnsupportedFileError(f'{path.name}: {err}') from err
+        self._sources.update({key: f'{self.fp.name}: {name}' for key, name in book._sources.items()})
+        return chapters
 
     def add_chapter(self, second_archive, start=None, end=None) -> tuple:
         try:
@@ -360,7 +390,10 @@ class ComicArchive():
 
         # ensure chapter1 is populated
         self.fetch_chapters()
-        self._chapter_lengths.append(len(new_chapter))
+        if start or end:
+            self._chapter_lengths.append(len(new_chapter))
+        else:
+            self._chapter_lengths.extend(len(c) for c in second_archive.fetch_chapters())
         self._index.extend(new_chapter)
         self._sources.update(second_archive._sources)
         return tuple(self.fetch_pages())
@@ -511,6 +544,8 @@ class ComicArchive():
         return self._index.pop(index)
 
     def cleanup(self):
+        for book in self._nested:
+            book.cleanup()
         for cachedir in (self._cachedir, *self._converted_dirs):
             if cachedir.exists():
                 mylog(f'cleanup(): {cachedir}')

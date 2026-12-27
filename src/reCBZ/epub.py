@@ -119,8 +119,11 @@ def multi_chapter_epub(name:str, chapters:list, savepath:str) -> str:
     book.set_language('en')
     book.set_identifier(str(uuid4()))
 
-    if POP_COVER and len(chapters[0]) > 1:
+    if POP_COVER:
         cover = chapters[0].pop(0)
+        # there was nothing but a cover before the first actual chapter
+        if not chapters[0]:
+            chapters = chapters[1:]
     else:
         cover = chapters[0][0]
     covert_ops = f'cover{cover.fmt.ext[0]}'

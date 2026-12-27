@@ -6,8 +6,12 @@ import shutil
 import subprocess
 import tarfile
 import zlib
+from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
+from typing import NamedTuple, Optional
 from urllib.parse import unquote
+from uuid import uuid4
 from xml.etree import ElementTree
 from zipfile import ZipFile, BadZipFile, is_zipfile
 
@@ -26,6 +30,18 @@ SEARCH_LENGTH = 1024 * 1024
 
 class UnsupportedFileError(ValueError):
     """The file is damaged, or isn't something we can read"""
+
+
+class NoImagesError(UnsupportedFileError):
+    """The file can be read, but isn't a comic"""
+
+
+class Entry(NamedTuple):
+    """A file inside of an archive. Unknown attributes are None"""
+    name: str
+    size: Optional[int] = None
+    crc: Optional[int] = None
+    encrypted: bool = False
 
 
 def identify(fp) -> tuple:
@@ -60,8 +76,7 @@ def looks_like_book(fp) -> bool:
     return Path(fp).suffix.lower() not in IMAGE_EXTS and identify(fp)[0] is not None
 
 
-def unpack(fp, dest) -> None:
-    """Extract to dest, or raise UnsupportedFileError with a readable reason"""
+def _identify_supported(fp) -> tuple:
     kind, offset = identify(fp)
     if kind is None:
         raise UnsupportedFileError('not an archive')
@@ -69,22 +84,92 @@ def unpack(fp, dest) -> None:
         raise UnsupportedFileError('damaged or incomplete zip file')
     elif kind in ('pdf', 'mobi'):
         raise UnsupportedFileError(f'{kind.upper()} files are not supported')
-    elif kind == 'zip':
+    return kind, offset
+
+
+@contextmanager
+def _without_prefix(fp, offset, copy):
+    """Path to the archive itself, if it was appended to some other file"""
+    if offset == 0:
+        yield fp
+        return
+    mylog(f'{fp}: archive found at byte {offset}')
+    try:
+        with open(fp, 'rb') as source, open(copy, 'wb') as file:
+            source.seek(offset)
+            shutil.copyfileobj(source, file)
+        yield copy
+    finally:
+        copy.unlink(missing_ok=True)
+
+
+def list_contents(fp, tempdir) -> list:
+    """Return an Entry for each file, without unpacking them. Raises
+    UnsupportedFileError in the same cases as unpack, if noticeable this early"""
+    kind, offset = _identify_supported(fp)
+    if kind == 'zip':
+        try:
+            with ZipFile(fp) as archive:
+                return [Entry(i.filename, i.file_size, i.CRC, bool(i.flag_bits & 1))
+                        for i in archive.infolist() if not i.is_dir()]
+        except BadZipFile as err:
+            raise UnsupportedFileError(f'damaged zip file ({err})') from err
+    elif kind == 'tar':
+        try:
+            with tarfile.open(fp) as archive:
+                return [Entry(member.name, member.size) for member in archive if member.isfile()]
+        except (tarfile.TarError, EOFError) as err:
+            raise UnsupportedFileError(f'damaged tar file ({err})') from err
+    copy = Path(tempdir) / f'{uuid4().hex}.{kind}'
+    with _without_prefix(fp, offset, copy) as archive_fp:
+        output = _run_external(archive_fp, kind, _list_commands(archive_fp))
+    if '\nPath = ' not in f'\n{output}':
+        return [Entry(line.strip()) for line in output.splitlines()
+                if line.strip() and not line.strip().endswith('/')]
+    # 7-Zip separates files with an empty line
+    entries = []
+    for block in output.replace('\r\n', '\n').split('\n\n'):
+        info = dict(line.split(' = ', 1) for line in block.splitlines() if ' = ' in line)
+        if 'Path' not in info or info.get('Folder') == '+' or info.get('Attributes', '').startswith('D'):
+            continue
+        entries.append(Entry(info['Path'].replace('\\', '/'),
+                             int(info['Size']) if info.get('Size', '').isdigit() else None,
+                             int(info['CRC'], 16) if info.get('CRC') else None,
+                             info.get('Encrypted') == '+'))
+    return entries
+
+
+def image_size(fp, name):
+    """Dimensions of an image inside of an archive, or None if they can't be
+    read without unpacking everything"""
+    kind, offset = identify(fp)
+    try:
+        if kind == 'zip':
+            with ZipFile(fp) as archive, archive.open(name) as file, Image.open(file) as img:
+                return img.size
+        # -so: print the contents. -spd: don't treat the name as a wildcard
+        args = ['e', '-so', '-spd', '-y', '-pnone', '--', str(Path(fp).resolve()), name.replace('/', os.sep)]
+        for program, arguments in _external_programs(args, None, None):
+            program = shutil.which(program)
+            if program is not None and arguments is args and kind in ('rar', '7z') and offset == 0:
+                result = subprocess.run([program, *args], stdin=subprocess.DEVNULL, capture_output=True)
+                with Image.open(BytesIO(result.stdout)) as img:
+                    return img.size
+    except Exception as err: # Pillow's parsers raise all sorts of things
+        mylog(f"{fp}: can't read the size of {name}: {err!r}")
+    return None
+
+
+def unpack(fp, dest) -> None:
+    """Extract to dest, or raise UnsupportedFileError with a readable reason"""
+    kind, offset = _identify_supported(fp)
+    if kind == 'zip':
         _unpack_zip(fp, dest)
     elif kind == 'tar':
         _unpack_tar(fp, dest)
-    elif offset > 0:
-        mylog(f'{fp}: {kind} archive found at byte {offset}')
-        inner = Path(f'{dest}.{kind}')
-        try:
-            with open(fp, 'rb') as source, open(inner, 'wb') as file:
-                source.seek(offset)
-                shutil.copyfileobj(source, file)
-            _unpack_external(inner, dest, kind)
-        finally:
-            inner.unlink(missing_ok=True)
     else:
-        _unpack_external(fp, dest, kind)
+        with _without_prefix(fp, offset, Path(f'{dest}.{kind}')) as archive_fp:
+            _run_external(archive_fp, kind, _unpack_commands(archive_fp, dest), dest)
 
 
 def _unpack_zip(fp, dest) -> None:
@@ -126,36 +211,51 @@ def _unpack_tar(fp, dest) -> None:
         raise UnsupportedFileError(f'damaged tar file ({err})') from err
 
 
-def _external_commands(fp, dest):
-    """Programs able to unpack rar and 7z. None of them are bundled with us"""
-    fp, dest = str(Path(fp).resolve()), str(dest)
-    # an (incorrect) password keeps them from asking for one
-    sevenzip = ['x', '-y', '-pnone', f'-o{dest}', '--', fp]
+def _external_programs(sevenzip, unrar, libarchive):
+    """Programs able to read rar and 7z, best first, with the arguments for
+    each. None of them are bundled with us"""
     folders = [os.environ.get(var) for var in ('ProgramFiles', 'ProgramFiles(x86)')]
     known_paths = [str(Path(folder, '7-Zip', '7z.exe')) for folder in folders if folder]
     for name in ('7z', '7zz', *known_paths):
         yield name, sevenzip
-    yield 'unrar', ['x', '-y', '-pnone', '--', fp, dest + os.sep]
+    yield 'unrar', unrar
     # libarchive. comes with Windows and MacOS, but GNU tar can't read these
     windows_tar = str(Path(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'tar.exe'))
     for name in ('bsdtar', windows_tar):
-        yield name, ['-xf', fp, '-C', dest]
+        yield name, libarchive
 
 
-def _unpack_external(fp, dest, kind) -> None:
-    dest = Path(dest)
+# an (incorrect) password keeps them from asking for one
+
+def _unpack_commands(fp, dest):
+    fp, dest = str(Path(fp).resolve()), str(dest)
+    return _external_programs(['x', '-y', '-pnone', f'-o{dest}', '--', fp],
+                              ['x', '-y', '-pnone', '--', fp, dest + os.sep],
+                              ['-xf', fp, '-C', dest])
+
+
+def _list_commands(fp):
+    fp = str(Path(fp).resolve())
+    return _external_programs(['l', '-slt', '-ba', '-sccUTF-8', '-pnone', '--', fp],
+                              ['lb', '-pnone', '--', fp],
+                              ['-tf', fp])
+
+
+def _run_external(fp, kind, commands, dest=None) -> str:
+    """Try each program until one succeeds, and return its output"""
     reason = ''
     found = False
-    for name, args in _external_commands(fp, dest):
+    for name, args in commands:
         program = shutil.which(name)
         if program is None or (kind == '7z' and name == 'unrar'):
             continue
         found = True
         result = subprocess.run([program, *args], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, errors='replace')
+                                capture_output=True, text=True,
+                                encoding='utf-8', errors='replace')
         mylog(f'{program}: returned {result.returncode}')
         if result.returncode == 0:
-            return
+            return result.stdout
         # the first program is the most reliable, so prefer its opinion
         if not reason:
             output = result.stderr + result.stdout
@@ -163,7 +263,7 @@ def _unpack_external(fp, dest, kind) -> None:
                 reason = 'password protected'
             else:
                 reason = f'damaged or incomplete {kind} file'
-        for leftover in dest.iterdir():
+        for leftover in Path(dest).iterdir() if dest is not None else ():
             shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
     if not found:
         raise UnsupportedFileError(f'install 7-Zip to read {kind} files')
@@ -183,7 +283,8 @@ def is_image(fp) -> bool:
 
 
 def find_pages(root) -> tuple:
-    """Return the images in reading order, followed by all remaining files"""
+    """Return the images in reading order, followed by any archives, and then
+    by all remaining files"""
     root = Path(root)
     pages, others = [], []
     for path in root.rglob('*'):
@@ -193,14 +294,15 @@ def find_pages(root) -> tuple:
         if '__MACOSX' in path.relative_to(root).parts or path.name.startswith('._'):
             continue
         (pages if is_image(path) else others).append(path)
-    if not pages:
-        if any(path.suffix.lower() in BOOK_EXTS for path in others):
-            raise UnsupportedFileError('contains other archives instead of images')
-        raise UnsupportedFileError('no images found')
+    archives = [path for path in others if path.suffix.lower() in BOOK_EXTS
+                and identify(path)[0] not in (None, 'pdf', 'mobi')]
+    if not pages and not archives:
+        raise NoImagesError('no images found')
+    others = [path for path in others if path not in archives]
     pages = human_sort(pages)
     if (root / 'META-INF' / 'container.xml').is_file():
         pages = _epub_order(root, pages)
-    return pages, human_sort(others)
+    return pages, human_sort(archives), human_sort(others)
 
 
 def _epub_order(root, pages) -> list:
