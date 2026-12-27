@@ -26,13 +26,17 @@ dependencies = [
 requires-python = ">=3.9"
 
 [project.optional-dependencies]
-dev = ["bumpver", "pip-tools",]
+dev = ["bumpver", "pip-tools", "pytest",]
 
 [project.urls]
 Homepage = "https://github.com/avalonv/reCBZ"
 
 [project.scripts]
 recbz = "reCBZ.__main__:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
 
 [tool.bumpver]
 current_version = "0.7.5"

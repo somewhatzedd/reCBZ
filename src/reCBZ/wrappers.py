@@ -94,11 +94,24 @@ def save(book):
     if not config.no_write:
         if config.overwrite:
             name = str(Path.joinpath(book.fp.parents[0], actual_stem))
-            book.fp.unlink()
+            # the new file may have another extension. don't replace a third,
+            # unrelated file just because it happens to share the name
+            target = book.output_path(config.archive_format, name)
+            if target.exists() and not target.samefile(book.fp):
+                print(f"[!] '{target}' already exists. Aborting")
+                raise AbortedRepackError
         # elif savedir TODO
         else:
             name = str(Path.joinpath(Path.cwd(), f'{actual_stem} [reCBZ]'))
-        new_fp = Path(book.write_archive(config.archive_format, file_name=name))
+        try:
+            new_fp = Path(book.write_archive(config.archive_format, file_name=name))
+        except OSError as err:
+            print(f"[!] Couldn't save '{book.fp.name}': {err}")
+            print('[!] Aborting, the original file was not modified')
+            raise AbortedRepackError from err
+        # only safe to delete once the new archive has been written
+        if config.overwrite and book.fp.exists() and not new_fp.samefile(book.fp):
+            book.fp.unlink()
     else:
         new_fp = book.fp
     book.cleanup()

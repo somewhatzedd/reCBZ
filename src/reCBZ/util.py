@@ -106,7 +106,7 @@ def worker_sigint_CTRL_C(func):
 def map_workers(func, tasks, multithread=False):
     pcount = min(len(tasks), config.pcount())
     if pcount == 1:
-        return map(func, tasks)
+        return list(map(func, tasks)) # callers iterate over this repeatedly
     elif multithread:
         # mourn the day they inevitably condense the parallel modules in
         # python and I have to recall how any of this works

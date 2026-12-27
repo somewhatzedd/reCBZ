@@ -27,7 +27,7 @@ import reCBZ.config as config
 POP_COVER = True
 
 
-def single_chapter_epub(name:str, pages:list) -> str:
+def single_chapter_epub(name:str, pages:list, savepath:str) -> str:
     book = epub.EpubBook()
 
     # attempt to distinguish author / title
@@ -42,8 +42,8 @@ def single_chapter_epub(name:str, pages:list) -> str:
     book.set_identifier(str(uuid4()))
 
     # repacking the same file many times over would lead to additional copies
-    # if we did include it
-    if POP_COVER:
+    # if we did include it. never leave the book without any pages, though
+    if POP_COVER and len(pages) > 1:
         cover = pages.pop(0)
     else:
         cover = pages[0]
@@ -106,15 +106,13 @@ def single_chapter_epub(name:str, pages:list) -> str:
     if config.ebook_profile is not None:
         for tag in config.ebook_profile.epub_properties:
             book.add_metadata(*tag)
-        source_fp = f'{name}{config.ebook_profile.epub_ext}'
-    else:
-        source_fp = f'{name}.epub'
 
-    epub.write_epub(source_fp, book, {})
-    return source_fp
+    # ebooklib silently ignores write errors by default
+    epub.write_epub(savepath, book, {'raise_exceptions': True})
+    return savepath
 
 
-def multi_chapter_epub(name:str, chapters:list) -> str:
+def multi_chapter_epub(name:str, chapters:list, savepath:str) -> str:
     book = epub.EpubBook()
 
     if ' - ' in name:
@@ -127,7 +125,7 @@ def multi_chapter_epub(name:str, chapters:list) -> str:
     book.set_language('en')
     book.set_identifier(str(uuid4()))
 
-    if POP_COVER:
+    if POP_COVER and len(chapters[0]) > 1:
         cover = chapters[0].pop(0)
     else:
         cover = chapters[0][0]
@@ -180,9 +178,7 @@ def multi_chapter_epub(name:str, chapters:list) -> str:
     if config.ebook_profile is not None:
         for tag in config.ebook_profile.epub_properties:
             book.add_metadata(*tag)
-        source_fp = f'{name}{config.ebook_profile.epub_ext}'
-    else:
-        source_fp = f'{name}.epub'
 
-    epub.write_epub(source_fp, book, {})
-    return source_fp
+    # ebooklib silently ignores write errors by default
+    epub.write_epub(savepath, book, {'raise_exceptions': True})
+    return savepath
