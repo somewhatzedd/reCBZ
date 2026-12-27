@@ -1,7 +1,7 @@
 # reCBZ - comic book repacker
 
 > [!NOTE]
->This is a continuation of the original project, [reCBZ](https://github.com/avalonv/reCBZ), which was created by [avalonv](https://github.com/avalonv). I forked this project in order to improve it with better handling, proper checks, and a wider range of compatibility with archives and file types. The original description for the project is below, but **the listed install instructions are for the previous version, not the updated one.** 
+>This is a continuation of the original project, [reCBZ](https://github.com/avalonv/reCBZ), which was created by [avalonv](https://github.com/avalonv). I forked this project in order to improve it with better handling, proper checks, and a wider range of compatibility with archives and file types. The original description for the project is below, but **the listed install instructions are for this updated version, not the original one.**
 >
 >Full disclosure: AI is involved, see [my profile](https://github.com/somewhatzedd) for more details on how it's used in my repositories/forks.
 
@@ -31,23 +31,19 @@ In short, it can:
 
 Requires [Python  ≥ 3.9](https://www.python.org/downloads/)
 
-<details>
-  <summary>Windows setup</summary>
+To install this version:
 
-If you're on the latest Python version (3.11), you may need to manually install `lxml` first:
-
-    pip install https://download.lfd.uci.edu/pythonlibs/archived/lxml-4.9.0-cp311-cp311-win_amd64.whl
-</details>
-
-Linux, MacOS, and Windows:
-
-    python -m pip install reCBZ
+    python -m pip install https://github.com/somewhatzedd/reCBZ/archive/refs/heads/master.zip
 
 or build from source:
 
-    git clone https://github.com/avalonv/reCBZ
+    git clone https://github.com/somewhatzedd/reCBZ
 
     python -m pip install -e reCBZ
+
+Reading .cbr and .cb7 files may also require [7-Zip](https://www.7-zip.org/), see [below](#why-not-save-as-cbr-and-cb7).
+
+`python -m pip install reCBZ` installs the original version instead, which doesn't include the changes made here.
 
 
 ## Usage
