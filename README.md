@@ -49,9 +49,11 @@ or build from source:
 
     recbz [options] files
 
-Accepts a valid .cbz, .epub, or .zip file, or a collection of files. With no arguments passed, it will try to repack the file(s) with slightly more compression.
+Accepts .cbz, .zip, .epub, .cbt, .cbr/.rar and .cb7/.7z files, or a collection of files. File types are detected from their contents, so a wrong extension doesn't matter. With no arguments passed, it will try to repack the file(s) with slightly more compression.
 
 The output file(s) will always be saved to the current directory as `filename [reCBZ].extension`, unless **--overwrite** is specified.
+
+If some of the files can't be read, the rest are still repacked, and the ones that failed are listed at the end. With **--join** nothing is written instead, unless **--force** is used to leave them out.
 
 ### Config
 
@@ -74,6 +76,8 @@ Merge the contents of all files starting with 'How do We Relationship' into a si
 
     recbz --join 'How do We Relationship'*.cbz
 
+Wildcards are sorted naturally, so 'Chapter 2' comes before 'Chapter 10'. Files listed one by one are joined in the order given (except for plain alphabetical order, which is what most shells turn wildcards into). The order is always printed.
+
 Rescale and convert all .cbz files on the current folder to high quality, black & white WebPs:
 
     recbz --size 1440x1920 --bw --convert webp --quality 90 *.cbz
@@ -86,15 +90,15 @@ It isn't perfect however: WebP adoption outside of web browsers has been glacial
 
 **TL;DR** If you're repacking content for the purpose of sharing with others on the web, it is recommended to avoid this format, as many devices still aren't capable of displaying them.
 
-## Why not support .cbr and .cb7 archives?
+## Why not save as .cbr and .cb7?
+
+These can be read, but not written. Reading them requires [7-Zip](https://www.7-zip.org/) or unrar to be installed, or the version of `tar` included with Windows and MacOS.
 
 Both WinRAR (.cbr) and 7zip (.cb7) are non-standard file compression programs. Undoubtedly they have helped many people compress files on PC, but they are not pre-installed on most operating systems, and thus cannot be opened on most mobile devices and e-Readers without some tinkering. Additionally, WinRAR is a proprietary program which limits official access to Windows, as the name suggests, which makes it annoying for future users that plan to read in other devices, and cannot be bundled with free software (such as this).
 
 Also, the compression algorithm used to pack images into a comic book archive has a negligible effect on the finished archive size, as the images are already compressed, so even if these programs *can* achieve higher compression ratios than zlib/zip in most cases, they offer little to no advantage for image content.
 
 **TL;DR** If distributing manga or comics over the web **PLEASE** stick to the standard .cbz format, as it's guaranteed to work on nearly every device. RAR is bad. Stop using RAR for this.
-
-You can use [7zip](https://www.7-zip.org/) to convert .cbr and .cb7 files to .cbz.
 
 ## Credits
 

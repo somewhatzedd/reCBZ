@@ -10,11 +10,12 @@ from pathlib import Path
 from itertools import chain
 from uuid import uuid4
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 import reCBZ
 import reCBZ.config as config
 from reCBZ.formats import *
+from reCBZ.sources import UnsupportedFileError, find_pages, unpack
 from reCBZ.util import mylog, map_workers, worker_sigint_CTRL_C, human_sort
 
 # TODO:
@@ -25,22 +26,29 @@ SOURCE_NAME:str = 'Source'
 chapter_prefix:str = 'v' # :) :D C:
 
 
-def write_zip(savepath, chapters):
+def zip_names(pages) -> list:
+    """Names for each page within the zip. The original names are kept only if
+    every reader would display them in the same order as we do"""
+    names = [page.rel_path.as_posix() for page in pages]
+    if names == sorted(names) == sorted(names, key=str.casefold) == human_sort(names):
+        return names
+    digits = max(3, len(str(len(pages))))
+    return [f'{i:0{digits}d}{page.fp.suffix}' for i, page in enumerate(pages, start=1)]
+
+
+def write_zip(savepath, chapters, comic_info=None):
     lead_zeroes = len(str(len(chapters)))
+    compression = (ZIP_DEFLATED, 9) if config.compress_zip else (ZIP_STORED,)
     # close even after errors, open files can't be deleted on Windows
     with ZipFile(savepath,'w') as new_zip:
-        for i, chapter in enumerate(chapters):
-            for page in chapter:
-
+        for i, chapter in enumerate(chapters, start=1):
+            for page, dest in zip(chapter, zip_names(chapter)):
                 if len(chapters) > 1: # no parent if there's only one chapter
-                    dest = Path(f'{chapter_prefix}{i+1:0{lead_zeroes}d}') / page.rel_path
-                else:
-                    dest = Path(page.rel_path)
+                    dest = f'{chapter_prefix}{i:0{lead_zeroes}d}/{dest}'
                 mylog(f"ZIP: write '{page.name}' to {dest}")
-                if config.compress_zip:
-                    new_zip.write(page.fp, dest, ZIP_DEFLATED, 9)
-                else:
-                    new_zip.write(page.fp, dest, ZIP_STORED)
+                new_zip.write(page.fp, dest, *compression)
+        if comic_info is not None:
+            new_zip.write(comic_info, 'ComicInfo.xml', *compression)
         new_zip.comment = str.encode(config.ZIPCOMMENT)
     return savepath
 
@@ -109,15 +117,10 @@ def convert_page_worker(task, options):
         log_buff = f'/open:  {page.fp}\n'
         source_fmt = page.fmt
         img = page.img
-    except (IOError, UnidentifiedImageError) as err:
+        img.load() # otherwise damaged files are only noticed when saving
+    except Exception as err: # Pillow's parsers raise all sorts of things
         if config.ignore_page_err:
-            mylog(f"{page.fp}: can't open file as image, ignoring...'")
-            return False, page
-        else:
-            raise err
-    except KeyError as err:
-        if config.ignore_page_err:
-            mylog(f"{page.fp}: invalid image format, ignoring...'")
+            mylog(f"{page.fp}: can't open file as image: {err!r}")
             return False, page
         else:
             raise err
@@ -129,11 +132,24 @@ def convert_page_worker(task, options):
         new_fmt = source_fmt
     page.fmt = new_fmt
 
+    # normalize unusual color modes. palettes can't be resized smoothly, and
+    # most formats don't support CMYK
+    if img.mode in ('P', 'PA') or 'transparency' in img.info:
+        img = img.convert('RGBA' if img.has_transparency_data else 'RGB')
+    elif img.mode == '1':
+        img = img.convert('L')
+    elif img.mode in ('CMYK', 'YCbCr', 'LAB', 'HSV'):
+        log_buff += '|trans: mode RGB\n'
+        img = img.convert('RGB')
+
     # apply format specific actions
-    if new_fmt is Jpeg:
-      if not img.mode == 'RGB':
-          log_buff += '|trans: mode RGB\n'
-          img = img.convert('RGB')
+    if new_fmt is Jpeg and img.mode not in ('RGB', 'L'):
+        log_buff += '|trans: mode RGB\n'
+        if img.mode in ('RGBA', 'LA'): # transparent areas would become black
+            img = img.convert('RGBA')
+            background = Image.new('RGBA', img.size, 'white')
+            img = Image.alpha_composite(background, img)
+        img = img.convert('RGB')
 
     # transform
     if options['grayscale']:
@@ -141,20 +157,16 @@ def convert_page_worker(task, options):
         img = img.convert('L')
 
     if all(options['size']):
-        log_buff += f'|trans: resize to {options["size"]}\n'
         width, height = img.size
-        new_size = options['size']
-        # preserve aspect ratio for landscape images
-        if page.landscape:
-            new_size = new_size[::-1]
-        n_width, n_height = new_size
-        # downscaling
-        if (width > n_width and height > n_height
-            and not options['nodown']):
-            img = img.resize((new_size), config.RESAMPLE_TYPE)
-        # upscaling
-        elif not options['noup']:
-            img = img.resize((new_size), config.RESAMPLE_TYPE)
+        max_width, max_height = options['size']
+        if width > height: # rotate the screen for landscape images
+            max_width, max_height = max_height, max_width
+        # largest size that fits the screen while preserving the aspect ratio
+        scale = min(max_width / width, max_height / height)
+        if (scale < 1 and not options['nodown']) or (scale > 1 and not options['noup']):
+            new_size = max(1, round(width * scale)), max(1, round(height * scale))
+            log_buff += f'|trans: resize to {new_size}\n'
+            img = img.resize(new_size, config.RESAMPLE_TYPE)
 
     LossyFmt.quality = options['quality']
 
@@ -197,12 +209,14 @@ class Page():
         if self._fmt is not None:
             return self._fmt
         else:
-            PIL_fmt = self.img.format
+            # don't keep the file open, or it can't be deleted on Windows
+            with Image.open(self.fp) as img:
+                PIL_fmt = img.format
             if PIL_fmt is None:
                 raise KeyError(f"Image.format returned None")
             elif PIL_fmt == "PNG":
                 return Png
-            elif PIL_fmt == "JPEG":
+            elif PIL_fmt in ("JPEG", "MPO"):
                 return Jpeg
             elif PIL_fmt == "WEBP":
                 # https://github.com/python-pillow/Pillow/discussions/6716
@@ -211,8 +225,10 @@ class Page():
                         return WebpLossless
                     else:
                         return WebpLossy
-            else:
-                raise KeyError(f"'{PIL_fmt}': invalid format")
+            elif PIL_fmt in ("AVIF", "JPEG2000"):
+                return Jpeg # we can't write these, so use the closest match
+            else: # GIF, BMP, TIFF, etc
+                return Png
 
     @fmt.setter
     def fmt(self, new):
@@ -234,6 +250,9 @@ class Page():
 
     @property
     def size(self):
+        if self._closed:
+            with Image.open(self.fp) as img:
+                return img.size
         return self.img.size
 
     @property
@@ -273,13 +292,21 @@ class ComicArchive():
         self._chapter_lengths = []
         self._chapters = []
         self._bad_files = []
+        reCBZ.GLOBAL_CACHEDIR.mkdir(exist_ok=True)
         self._cachedir = Path(tempfile.mkdtemp(prefix='book_', dir=reCBZ.GLOBAL_CACHEDIR))
+        self._comic_info = None
+        self._sources = {self._cachedir.name: self.fp.name}
         self._converted_dirs = []
         self._extracted = False
 
     @property
     def bad_files(self):
         return self._bad_files
+
+    def describe(self, path) -> str:
+        """Name of an extracted file, and of the book it came from"""
+        source = next((self._sources[part] for part in path.parts if part in self._sources), '?')
+        return f'{source}: {path.name}'
 
     def fetch_pages(self):
         if not self._extracted:
@@ -298,36 +325,17 @@ class ComicArchive():
             del index_copy[:length]
         return chapters
 
-    def extract(self, count:int=0, raw:bool=False) -> tuple:
-        try:
-            source_zip = ZipFile(self.fp)
-        except BadZipFile as err:
-            raise ValueError(f"Fatal: '{self.fp}': not a zip file")
-
-        compressed_files = source_zip.namelist()
-        assert len(compressed_files) >= 1, 'no files in archive'
-        if count > 0:
-            # select x images from the middle of the archive, in increments of 2
-            if count * 2 > len(compressed_files):
-                raise ValueError(f"{self.fp} is smaller than samples * 2")
-            delta = int(len(compressed_files) / 2)
-            compressed_files = compressed_files[delta-count:delta+count:2]
-
+    def extract(self) -> tuple:
+        """Unpack, and return the pages in reading order"""
         mylog(f'Extracting: {self.fp}', progress=True)
-        for file in compressed_files:
-            source_zip.extract(file, self._cachedir)
-
-        # god bless you Georgy https://stackoverflow.com/a/50927977/
-        raw_paths = tuple(filter(Path.is_file, Path(self._cachedir).rglob('*')))
-        # solves the need to invert files in EPUB, where the destination can't
-        # be inferred from the original filepath. critical, because files are
-        # randomly ordered on Windows (probably due to the ZLIB implementation)
-        sorted_paths = tuple(human_sort(raw_paths))
-        sorted_pages = tuple(Page(path) for path in sorted_paths)
-
+        unpack(self.fp, self._cachedir)
+        images, others = find_pages(self._cachedir)
+        for path in others:
+            mylog(f'ignoring {path.relative_to(self._cachedir)}')
+            if path.name.lower() == 'comicinfo.xml':
+                self._comic_info = path
         mylog('', progress=True)
-        if raw: return sorted_paths
-        else: return sorted_pages
+        return tuple(Page(path) for path in images)
 
     def add_chapter(self, second_archive, start=None, end=None) -> tuple:
         try:
@@ -354,6 +362,7 @@ class ComicArchive():
         self.fetch_chapters()
         self._chapter_lengths.append(len(new_chapter))
         self._index.extend(new_chapter)
+        self._sources.update(second_archive._sources)
         return tuple(self.fetch_pages())
 
     def _plan_conversion(self, pages) -> list:
@@ -403,8 +412,7 @@ class ComicArchive():
 
     def compute_fmt_sizes(self) -> tuple:
         def compute_single_fmt(sample_pages, cachedir, fmt) -> tuple:
-            fmtdir = Path.joinpath(cachedir, fmt.name)
-            Path.mkdir(fmtdir)
+            fmtdir = Path(tempfile.mkdtemp(prefix=f'{fmt.name}_', dir=cachedir))
 
             options = dict(self._page_opt) # ensure it's a copy
             options['format'] = fmt
@@ -414,15 +422,21 @@ class ComicArchive():
 
             # pages don't need to be sorted here, as they're discarded
             converted_pages = [item[1] for item in results if item[0]]
+            if len(converted_pages) < len(sample_pages):
+                raise UnsupportedFileError('damaged images')
             nbytes = sum(page.fp.stat().st_size for page in converted_pages)
             return nbytes, fmt.desc, fmt.name
 
-        # extract images and compute their original size
-        # manually call extract so we don't overwrite _pages cache
-        source_pages = self.extract(count=config.samples_count)
+        # select pages at regular intervals, and compute their original size
+        pages = self.fetch_pages()
+        count = min(config.samples_count, len(pages))
+        source_pages = [pages[int((i + 0.5) * len(pages) / count)] for i in range(count)]
         nbytes = sum(page.fp.stat().st_size for page in source_pages)
         mylog(f'reference format: {source_pages[0].name}')
-        source_fmt = source_pages[0].fmt
+        try:
+            source_fmt = source_pages[0].fmt
+        except OSError as err:
+            raise UnsupportedFileError('damaged images') from err
         source_fsize = [nbytes, f'{SOURCE_NAME} ({source_fmt.desc})',
                         source_fmt.name]
 
@@ -474,7 +488,9 @@ class ComicArchive():
                 title = Path(file_name).name if file_name else self.fp.stem
                 write_epub(str(temp_path), chapters, title)
             else:
-                write_zip(str(temp_path), chapters)
+                # describes a single issue, so it's wrong for joined books
+                comic_info = self._comic_info if len(chapters) == 1 else None
+                write_zip(str(temp_path), chapters, comic_info)
             verify_archive(temp_path, page_count)
             mylog(f'Write .{book_format}: {new_path}', progress=True)
             os.replace(temp_path, new_path)

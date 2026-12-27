@@ -32,7 +32,7 @@ class WebpLossy(LossyFmt):
 
     @classmethod
     def save(cls, img:Image.Image, dest):
-        img.save(dest, fomrat='WEBP', lossless=cls.lossless, method=5, quality=cls.quality)
+        img.save(dest, format='WEBP', lossless=cls.lossless, method=5, quality=cls.quality)
 
 
 class WebpLossless(LosslessFmt):

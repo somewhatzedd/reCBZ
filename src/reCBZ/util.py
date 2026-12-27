@@ -1,10 +1,11 @@
+import re
+import sys
 import textwrap
 import signal
-import platform
-from re import split
 from multiprocessing import Pool
 from multiprocessing.pool import ThreadPool
 from functools import wraps
+from pathlib import Path
 
 import reCBZ.config as config
 
@@ -13,7 +14,16 @@ class MPrunnerInterrupt(KeyboardInterrupt):
     """KeyboardInterrupt gracefully caught in MP_runner, please catch me"""
 
 
-def shorten(*args, width=config.term_width()) -> str:
+def tolerate_encoding() -> None:
+    """Print '?' instead of crashing if the terminal, or the file we're being
+    redirected to, can't represent a character"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='replace')
+
+
+def shorten(*args, width=None) -> str:
+    if width is None: width = config.term_width()
     text = ' '.join(args)
     return textwrap.shorten(text, width=width, placeholder='...')
 
@@ -38,14 +48,23 @@ def mylog(msg:str, progress=False) -> None:
         print(msg, end='\r', flush=True)
 
 
-def human_sort(lst) -> list:
-    """ Sort the given iterable in the way that humans expect."""
+def natural_key(path) -> tuple:
+    """Sort key which places 'Chapter 2' before 'Chapter 10', and 'Chapter 10'
+    before 'Chapter 10.5'"""
     # https://stackoverflow.com/a/2669120/
-    if not type(lst[0]) is str:
-        lst = [str(i) for i in lst]
-    convert = lambda text: int(text) if text.isdigit() else text
-    alphanum_key = lambda key: [convert(c) for c in split('([0-9]+)', key)]
-    return sorted(lst, key = alphanum_key)
+    def split(text):
+        return [int(c) if i % 2 else c for i, c in enumerate(re.split('([0-9]+)', text.casefold()))]
+
+    path = Path(path)
+    # the extension would otherwise be compared to the .5
+    stem = re.sub(r'(\.(cbz|zip|k?epub|cbr|rar|cb7|7z|cbt|tar))+$', '', path.name, flags=re.I)
+    if stem == path.name: stem = path.stem
+    return [split(part) for part in (*path.parts[:-1], stem)], str(path)
+
+
+def human_sort(lst) -> list:
+    """ Sort the given paths in the way that humans expect."""
+    return sorted(lst, key=natural_key)
 
 
 def human_bytes(b:float) -> str:
@@ -73,7 +92,11 @@ def pool_CTRL_C_handler(*args, **kwargs):
     ctrl_c_entered = True
 
 
-def init_pool():
+def init_pool(loglevel, ignore_page_err):
+    # where processes are spawned instead of forked, they don't inherit config
+    config.loglevel = loglevel
+    config.ignore_page_err = ignore_page_err
+    tolerate_encoding()
     # set global variable for each process in the pool:
     global ctrl_c_entered
     global default_sigint_handler
@@ -113,11 +136,8 @@ def map_workers(func, tasks, multithread=False):
         with ThreadPool(processes=pcount) as Tpool:
             return Tpool.map(func, tasks)
     else:
-        if platform.system == 'windows':
-            # this hangs on Unix, but prevents hanging on Windows (insanity)
-            # god bless https://stackoverflow.com/a/68695455/
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-        with Pool(processes=pcount, initializer=init_pool) as MPpool:
+        with Pool(processes=pcount, initializer=init_pool,
+                  initargs=(config.loglevel, config.ignore_page_err)) as MPpool:
             try:
                 return MPpool.map(func, tasks)
             except KeyboardInterrupt:

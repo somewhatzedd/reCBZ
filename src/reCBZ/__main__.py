@@ -1,5 +1,5 @@
 import argparse
-import platform
+import traceback
 import zipfile
 import re
 import sys
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import reCBZ
 import reCBZ.config as config
-from reCBZ import wrappers, util
+from reCBZ import sources, wrappers, util
 from reCBZ.profiles import ProfileDict
 
 
@@ -24,28 +24,40 @@ def print_title() -> None:
     print(title_multiline)
 
 
-def unix_like_glob(arglist:list) -> list:
-    """What we're essentially trying to supplant here is powershell's obtuse
-    Get-ChildItem 'pattern' | foreach {cmd $_.FullName}, because it's just
-    ridiculous expecting users to memorize that when a simple asterisk could do
-    the job. PS if you're using Windows this is a reminder your OS SUCKS ASS"""
+def expand_paths(arglist:list) -> list:
+    """Expand wildcards, which Windows shells leave up to each program, in the
+    order a human would sort the files"""
     import glob
 
     new = []
     for arg in arglist:
-        if '*' in arg:
-            new.extend(glob.glob(str(arg)))
+        if '*' in arg and not Path(arg).exists():
+            # brackets are common in filenames, so they're not special
+            matches = glob.glob(arg.replace('[', '[[]'))
+            new.extend(util.human_sort(m for m in matches if not Path(m).is_dir()))
+            if not matches:
+                new.append(arg) # reported as missing
         else:
             new.append(arg)
-
+    # Unix shells do expand them, but place 'Chapter 10' before 'Chapter 2'.
+    # any other order must have been typed by the user, so it's respected
+    if new in (sorted(new), sorted(new, key=str.casefold)):
+        new = util.human_sort(new)
     return new
 
 
+def print_problems(problems:list, total:int) -> None:
+    print(f'[!] {len(problems)} of {total} files were not repacked:')
+    for path, reason in problems:
+        print(f'    {path}: {reason}')
+
+
 def main():
+    util.tolerate_encoding()
     # o god who art in heaven please guard mine anime girls
     mutually_exclusive_groups = []
     wiki='https://github.com/avalonv/reCBZ/wiki'
-    desc='''accepted formats: .zip, .epub, .cbz. repacks to .cbz by default'''
+    desc='''accepted formats: .cbz, .cbr, .cb7, .cbt, .epub, .zip, .rar, .7z. repacks to .cbz by default'''
     parser = argparse.ArgumentParser(
             prog=reCBZ.CMDNAME,
             usage="%(prog)s [options] files",
@@ -77,7 +89,7 @@ def main():
         default=None,
         dest="force_write",
         action="store_true",
-        help="write archive even if there are page errors (dangerous)")
+        help="write archive even if pages or files have to be left out (dangerous)")
     # parser.add_argument( "-u", "--unpack", # mode_group
     #     default=None,
     #     const='unpack',
@@ -107,7 +119,7 @@ def main():
         const='join',
         dest="mode",
         action="store_const",
-        help="append the contents of each file to the leftmost file")
+        help="combine all files into one, in the order given. wildcards are sorted")
     parser.add_argument( "--noprev",
         default=False,
         dest="noprev",
@@ -319,22 +331,35 @@ def main():
         exit(0)
 
     # parse files
-    if platform.system() == 'Windows':
-        unknown_args = unix_like_glob(unknown_args)
-    paths = []
     for arg in unknown_args:
-        if Path(arg).is_file():
-            paths.append(arg)
-        elif Path(arg).is_dir():
-            print(f'{reCBZ.CMDNAME}: {arg}: is a directory')
-            parser.print_usage()
-            exit(1)
-        else:
+        if arg.startswith('-') and not Path(arg).exists():
             parser.print_help()
-            print(f'\nunknown file or option: {arg}')
+            print(f'\nunknown option: {arg}')
             exit(1)
+    paths, problems = [], []
+    for arg in expand_paths(unknown_args):
+        if Path(arg).is_dir():
+            problems.append((arg, 'is a directory'))
+        elif not Path(arg).is_file():
+            problems.append((arg, 'file not found'))
+        else:
+            try:
+                if sources.looks_like_book(arg):
+                    paths.append(arg)
+                elif config.loglevel >= 0:
+                    print(f'[i] Skipping, not a book: {arg}')
+            except OSError as err:
+                problems.append((arg, err.strerror))
+    total = len(paths) + len(problems)
+
+    if args.mode == 'join' and problems and not config.force_write:
+        print_problems(problems, total)
+        print(f'{reCBZ.CMDNAME}: join: use --force to leave them out')
+        exit(1)
 
     if len(paths) <= 0:
+        for path, reason in problems:
+            print(f'{reCBZ.CMDNAME}: {path}: {reason}')
         print(f'{reCBZ.CMDNAME}: missing input file (see --help)')
         parser.print_usage()
         exit(1)
@@ -347,7 +372,10 @@ def main():
     if args.noprev:
         new = []
         for filename in paths:
-            comment = zipfile.ZipFile(filename).comment
+            comment = b''
+            if zipfile.is_zipfile(filename):
+                with zipfile.ZipFile(filename) as archive:
+                    comment = archive.comment
             if not comment == str.encode(config.ZIPCOMMENT):
                 new.append(filename)
         diff = len(paths) - len(new)
@@ -359,31 +387,27 @@ def main():
                 paths = new
 
     # everything passed. do stuff
-    exit_code = 0
     if reCBZ.SHOWTITLE and config.loglevel >= 0: print_title()
+    modes = {None: wrappers.repack_archive,
+             'compare': wrappers.compare_fmts_archive,
+             'assist': wrappers.assist_repack_archive,
+             'auto': wrappers.auto_repack_archive}
+    if args.mode == 'join':
+        tasks = [(paths[0], lambda _: wrappers.join_archives(paths[0], paths[1:]))]
+    else:
+        tasks = [(filename, modes[args.mode]) for filename in paths]
     try:
-        if args.mode == 'join':
-            wrappers.join_archives(paths[0], paths[1:])
-        for filename in paths:
+        for filename, action in tasks:
             try:
-                if args.mode is None:
-                    wrappers.repack_archive(filename)
-                elif args.mode == 'unpack':
-                    wrappers.unpack_archive(filename)
-                elif args.mode == 'compare':
-                    wrappers.compare_fmts_archive(filename)
-                elif args.mode == 'assist':
-                    wrappers.assist_repack_archive(filename)
-                elif args.mode == 'auto':
-                    wrappers.auto_repack_archive(filename)
-            except (wrappers.AbortedRepackError, wrappers.AbortedCompareError):
-                exit_code = 2
-                continue
+                action(filename)
+            except Exception as err: # one bad file shouldn't stop the others
+                if config.loglevel >= 2: traceback.print_exc()
+                reason = str(err) or type(err).__name__
+                problems.append((filename, reason))
+                print(f'[!] {Path(filename).name}: {reason}')
     except (KeyboardInterrupt, util.MPrunnerInterrupt):
         print('\nGoooooooooodbye')
         exit(1)
-    except wrappers.AbortedRepackError:
-        exit_code = 2
     finally:
         g_cache = reCBZ.GLOBAL_CACHEDIR
         if g_cache.exists():
@@ -393,7 +417,12 @@ def main():
             except PermissionError:
                 util.mylog(f"PermissionError, couldn't clean {g_cache}")
 
-    return exit_code
+    if args.mode == 'join':
+        return 2 if problems else 0
+    if problems:
+        print_problems(problems, total)
+        return 2
+    return 0
 
 if __name__ == '__main__':
     # catching errors here won't always work, presumably because of namespace

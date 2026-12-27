@@ -1,8 +1,5 @@
 import time
-import re
 from pathlib import Path
-
-from PIL import UnidentifiedImageError
 
 import reCBZ
 import reCBZ.config as config
@@ -10,14 +7,11 @@ from reCBZ.archive import ComicArchive
 from reCBZ.util import human_bytes, pct_change, shorten, mylog
 
 actual_stem = ''
+_saved = set() # files created by this process
 
 
 class AbortedRepackError(IOError):
     """Some files couldn't be converted and are missing from the archive"""
-
-
-class AbortedCompareError(IOError):
-    """Caught PIL.UnidentifiedImageError in Archive.compute_fmt_sizes"""
 
 
 def pprint_fmt_stats(base:tuple, totals:tuple) -> None:
@@ -70,19 +64,12 @@ def save(book):
     global actual_stem
     bad_files = book.bad_files
     if len(bad_files) > 0:
-        if re.compile('\\.epub$').match(book.fp.suffix):
-            old_len = len(bad_files)
-            bad_files = [f for f in bad_files if not reCBZ.EPUB_FILES.match(str(f))]
-            filtered = old_len - len(bad_files)
-            if config.loglevel >= 0:
-                print(f'[i] EPUB: filtered {filtered} files')
-        if not config.force_write and len(bad_files) > 0:
-            print(f'{book.fp.name}:')
-            [print(f'error: {file.name}') for file in bad_files]
+        if not config.force_write:
+            for file in bad_files:
+                print(f'[!] damaged page: {book.describe(file)}')
             print(f"[!] {len(bad_files)} files couldn't be converted")
             print('[!] Aborting (--force not specified)')
-            print(''.rjust(config.term_width(), '^'))
-            raise AbortedRepackError
+            raise AbortedRepackError(f"{len(bad_files)} damaged pages")
 
     # fix suffix when source has two suffixes (kobo epub)
     try:
@@ -98,61 +85,49 @@ def save(book):
             # unrelated file just because it happens to share the name
             target = book.output_path(config.archive_format, name)
             if target.exists() and not target.samefile(book.fp):
-                print(f"[!] '{target}' already exists. Aborting")
-                raise AbortedRepackError
+                raise AbortedRepackError(f"'{target}' already exists")
         # elif savedir TODO
         else:
-            name = str(Path.joinpath(Path.cwd(), f'{actual_stem} [reCBZ]'))
+            base = name = str(Path.joinpath(Path.cwd(), f'{actual_stem} [reCBZ]'))
+            # books from different folders may share the same name
+            i = 2
+            while str(book.output_path(config.archive_format, name)).lower() in _saved:
+                name = f'{base} ({i})'
+                i += 1
         try:
             new_fp = Path(book.write_archive(config.archive_format, file_name=name))
         except OSError as err:
-            print(f"[!] Couldn't save '{book.fp.name}': {err}")
-            print('[!] Aborting, the original file was not modified')
-            raise AbortedRepackError from err
+            raise AbortedRepackError(f"couldn't save, original not modified: {err}") from err
+        _saved.add(str(new_fp).lower())
         # only safe to delete once the new archive has been written
         if config.overwrite and book.fp.exists() and not new_fp.samefile(book.fp):
             book.fp.unlink()
     else:
         new_fp = book.fp
-    book.cleanup()
     return str(new_fp)
 
 
 def compare_fmts_archive(fp:str, quiet=False) -> tuple:
     """Run a sample with each image format, return the results"""
+    book = ComicArchive(fp)
     try:
-        results = ComicArchive(fp).compute_fmt_sizes()
-    except UnidentifiedImageError as err:
-        print("[!] Can't calculate size: PIL.UnidentifiedImageError. Aborting")
-        raise AbortedCompareError
+        return _compare(book, quiet)
+    finally:
+        book.cleanup()
+
+
+def _compare(book, quiet=False) -> tuple:
+    results = book.compute_fmt_sizes()
     if not quiet:
         pprint_fmt_stats(results[0], results[1:])
     return results
 
 
-def unpack_archive(fp:str) -> None:
-    # not implemented yet
-    """Unpack the archive, converting all images within
-    Returns path to repacked archive"""
-    if config.loglevel >= 0: print(shorten('[i] Unpacking', fp))
-    unpacked = ComicArchive(fp).extract()
-    for file in unpacked:
-        print(file)
-    exit(1)
-
-
-def repack_archive(fp:str) -> str:
-    """Repack the archive, converting all images within
-    Returns path to repacked archive"""
-    if config.loglevel >= 0: print(shorten('[i] Repacking', fp))
-    source_fp = Path(fp)
-    start_t = time.perf_counter()
-    book = ComicArchive(str(source_fp))
-    book.extract()
-    source_stats = {'name':source_fp.stem,
-                    'size':source_fp.stat().st_size,
-                    'type':source_fp.suffix[1:]}
-    book.convert_pages() # page attributes are inherited from Config at init
+def _repack(book, start_t:float, source_size:int, fmt=None) -> str:
+    source_stats = {'name':book.fp.stem,
+                    'size':source_size,
+                    'type':book.fp.suffix[1:]}
+    book.convert_pages(fmt) # other attributes are inherited from Config at init
     new_fp = Path(save(book))
     new_stats = {'name':new_fp.name,
                  'size':new_fp.stat().st_size,
@@ -161,59 +136,77 @@ def repack_archive(fp:str) -> str:
     return str(new_fp)
 
 
+def repack_archive(fp:str, choose_fmt=None) -> str:
+    """Repack the archive, converting all images within. choose_fmt is an
+    optional function which receives the book and returns a format name
+    Returns path to repacked archive"""
+    if config.loglevel >= 0: print(shorten('[i] Repacking', fp))
+    start_t = time.perf_counter()
+    book = ComicArchive(fp)
+    try:
+        fmt = choose_fmt(book) if choose_fmt is not None else None
+        return _repack(book, start_t, Path(fp).stat().st_size, fmt)
+    finally:
+        book.cleanup()
+
+
 def join_archives(main_path:str, paths:list) -> str:
     """Concatenates the contents of paths to main_path and repacks
     Returns path to concatenated archive"""
-    if config.loglevel >= 0: print(shorten('[i] Repacking', main_path))
-    source_fp = Path(main_path)
     start_t = time.perf_counter()
-    main_book = ComicArchive(main_path)
-    sum_size = sum(Path(file).stat().st_size for file in paths)
-    source_stats = {'name':source_fp.stem,
-                    'size':sum_size,
-                    'type':source_fp.suffix[1:]}
-    for file in paths:
-        book = ComicArchive(file)
-        main_book.add_chapter(book)
-    main_book.convert_pages()
-    new_fp = Path(save(main_book))
-    new_stats = {'name':new_fp.name,
-                 'size':new_fp.stat().st_size,
-                 'type':new_fp.suffix[1:]}
-    pprint_repack_stats(source_stats, new_stats, start_t)
-    main_book.cleanup()
-    return str(new_fp)
+    all_paths = [main_path, *paths]
+    if config.loglevel >= 0:
+        print('[i] Joining, in this order:')
+        for i, fp in enumerate(all_paths, start=1):
+            print(f'{i:>4}. {Path(fp).name}')
+
+    books, problems = [], []
+    try:
+        # find every problem before spending any time on conversion
+        for fp in all_paths:
+            book = ComicArchive(fp)
+            try:
+                book.fetch_pages()
+                books.append(book)
+            except (OSError, ValueError) as err:
+                book.cleanup()
+                problems.append(f'{Path(fp).name}: {err}')
+        for problem in problems:
+            print(f'[!] {problem}')
+        # a book which silently lacks a chapter is worse than no book
+        if problems and not config.force_write:
+            raise AbortedRepackError(f"{len(problems)} files can't be joined. "
+                                     "use --force to leave them out")
+        if len(books) < 2:
+            raise AbortedRepackError('at least two valid files are needed')
+        source_size = sum(book.fp.stat().st_size for book in books)
+        for book in books[1:]:
+            books[0].add_chapter(book)
+        return _repack(books[0], start_t, source_size)
+    finally:
+        for book in books:
+            book.cleanup()
 
 
 def assist_repack_archive(fp:str) -> str:
     """Run a sample with each image format, then ask which to repack
     the rest of the archive with
     Returns path to repacked archive"""
-    results = compare_fmts_archive(fp)
-    options_dic = {i : total[2] for i, total in enumerate(results[1:])}
-    metavar = f'[1-{len(options_dic)}]'
-    while True:
-        try:
-            reply = int(input(f"■─■ Proceed with {metavar}: ")) - 1
-            selection = options_dic[reply]
-            break
-        except (ValueError, KeyError):
-            print('[!] Ctrl+C to cancel')
-            continue
-        except KeyboardInterrupt:
-            print('[!] Aborting')
-            exit(1)
-    config.img_format = selection
-    return repack_archive(fp)
+    def ask(book) -> str:
+        results = _compare(book)
+        options_dic = {i : total[2] for i, total in enumerate(results[1:])}
+        metavar = f'[1-{len(options_dic)}]'
+        while True:
+            try:
+                reply = int(input(f"■─■ Proceed with {metavar}: ")) - 1
+                return options_dic[reply]
+            except (ValueError, KeyError):
+                print('[!] Ctrl+C to cancel')
+    return repack_archive(fp, ask)
 
 
 def auto_repack_archive(fp:str) -> str:
     """Run a sample with each image format, then automatically pick
     the smallest format to repack the rest of the archive with
     Returns path to repacked archive"""
-    results = compare_fmts_archive(fp, quiet=True)
-    selection = {"desc":results[1][1], "name":results[1][2]}
-    fmt_name = selection['name']
-    fmt_desc = selection['desc']
-    config.img_format = fmt_name
-    return repack_archive(fp)
+    return repack_archive(fp, lambda book: _compare(book, quiet=True)[1][2])

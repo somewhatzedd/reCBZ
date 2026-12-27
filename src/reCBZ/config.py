@@ -60,7 +60,6 @@ def term_width() -> int:
         elif TERM_COLUMNS < 30: max_width = 30
         else: max_width = TERM_COLUMNS - 2
     except (AssertionError, OSError):
-        print("[!] Can't determine terminal size, defaulting to 78 cols")
         max_width = 78
     return max_width
 
@@ -76,7 +75,7 @@ def set_profile(name) -> None:
     # if profile.prefer_epub:
     archive_format = 'epub'
     ebook_profile = profile
-    blacklisted_fmts += profile.blacklisted_fmts
+    blacklisted_fmts = f'{blacklisted_fmts} {profile.blacklisted_fmts}'.strip()
 
 
 def allowed_page_formats() -> tuple:

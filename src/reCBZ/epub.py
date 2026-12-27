@@ -54,14 +54,8 @@ def single_chapter_epub(name:str, pages:list, savepath:str) -> str:
     for page_i, page in enumerate(pages, start=1):
         static_dest = f'static/{page_i}{page.fmt.ext[0]}'
         mime_type = page.fmt.mime
-        if config.ebook_profile is not None:
-            if page.landscape:
-                height, width = config.ebook_profile.size
-            else:
-                width, height = config.ebook_profile.size
-        else:
-            width, height = page.size
-        size_str = f'width={width} height={height}'
+        width, height = page.size
+        size_str = f'width="{width}" height="{height}"'
         mylog(f'writing {page.fp} to {static_dest} as {mime_type}')
 
         item = epub.EpubHtml(title=f'Page {page_i}',
@@ -69,7 +63,7 @@ def single_chapter_epub(name:str, pages:list, savepath:str) -> str:
         item.content=f'''<html>
                             <head></head>
                             <body>
-                                <img src="{static_dest}" {size_str}'/>
+                                <img src="{static_dest}" {size_str}/>
                             </body>
                          </html>'''
 
@@ -140,14 +134,8 @@ def multi_chapter_epub(name:str, chapters:list, savepath:str) -> str:
             chapter_name = f'Ch {chapter_i:0{lead_zeroes}d}'
             static_dest = f'static/{chapter_name}/{page_i}{page.fmt.ext[0]}'
             mime_type = page.fmt.mime
-            if config.ebook_profile is not None:
-                if page.landscape:
-                    height, width = config.ebook_profile.size
-                else:
-                    width, height = config.ebook_profile.size
-            else:
-                width, height = page.size
-            size_str = f'width={width} height={height}'
+            width, height = page.size
+            size_str = f'width="{width}" height="{height}"'
             mylog(f'writing {page.fp} to {static_dest} as {mime_type}')
 
             item = epub.EpubHtml(title=f'{chapter_name} Page {page_i}',
@@ -155,7 +143,7 @@ def multi_chapter_epub(name:str, chapters:list, savepath:str) -> str:
             item.content=f'''<html>
                                 <head></head>
                                 <body>
-                                    <img src="{static_dest}" {size_str}'/>
+                                    <img src="{static_dest}" {size_str}/>
                                 </body>
                              </html>'''
 
